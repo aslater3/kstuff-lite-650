@@ -152,8 +152,13 @@ static void kmalloc_add_block(size_t min_size)
     {
         if(mem_blocks[i] || mem_blocks[i+1])
             continue;
-        while(!mem_blocks[i])
+        /* r0gdb_kmalloc uses M_NOWAIT, so it can return 0 under kernel heap
+         * fragmentation. The original spin had no exit condition and would
+         * hang the payload forever. Cap it and fail loudly instead. */
+        for(int tries = 0; tries < 16 && !mem_blocks[i]; tries++)
             mem_blocks[i] = r0gdb_kmalloc(block_size);
+        if(!mem_blocks[i])
+            die();
         mem_blocks[i+1] = mem_blocks[i] + block_size;
         return;
     }
@@ -311,14 +316,17 @@ void* load_kelf(void* ehdr, const char** symbols, uint64_t* values, void** base,
         {
             uint64_t* sym = symtab + 3 * (oia[1] >> 32);
             const char* name = strtab + (uint32_t)sym[0];
-            uint64_t value = sym[1];
-            if(!value)
+            /* Resolve from values[] on EVERY call. This used to cache the
+             * result into sym[1] inside the embedded .incbin ELF, which meant
+             * CPUs 1..15 (where sym[1] was already nonzero) silently reused
+             * CPU 0's .pcpu/.tss/.ist/.uelf_cr3/.uelf_entry pointers. */
+            uint64_t value = 0;
             {
                 int found = 0;
                 for(size_t i = 0; symbols[i]; i++)
                     if(!strcmp(symbols[i], name))
                     {
-                        sym[1] = value = values[i];
+                        value = values[i];
                         found = 1;
                         break;
                     }
@@ -1535,8 +1543,10 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         for(size_t j = 0; j < 256; j++)
             comparison_table_data[256*i+j] = 8*(1+(i>j)-(i<j));
     //trying to copyin the whole 64k at once hangs here for some reason
-    for(size_t i = 0; i < 256; i++)
-        copyin(comparison_table+256*i, comparison_table_data+256*i, 256);
+    /* One copyin per 4 KiB instead of one per 256-byte row (256 -> 16 calls).
+     * Each copyin is two kwrite20 socket writes plus a pipe write. */
+    for(size_t i = 0; i < 65536; i += 4096)
+        copyin(comparison_table+i, comparison_table_data+i, 4096);
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
         shared_area_kernel = comparison_table - SHARED_AREA_SIZE;
