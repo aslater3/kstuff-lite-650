@@ -350,6 +350,7 @@ void* load_kelf(void* ehdr, const char** symbols, uint64_t* values, void** base,
     }
     /* Single kernel write for the fully-relocated image. */
     kmemcpy(kptr, staging, kernel_size);
+    munmap(staging, kernel_size);
     *entry = kptr + *(uint64_t*)((char*)ehdr + 24);
     return kptr;
 }
@@ -1706,12 +1707,12 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         values[tss_idx] = TSS(cpu);
         void* uelf_entry = 0;
         void* uelf_base[2] = {0};
-        { char b[64]; snprintf(b, sizeof b, "S4a cpu=%d pcpu=%#llx tss=%#llx", cpu, (unsigned long long)PCPU(cpu, fwver), (unsigned long long)TSS(cpu)); notify(b); }
+        { char b[64]; snprintf(b, sizeof b, "S4a cpu=%d pcpu=%#llx tss=%#llx", cpu, (unsigned long long)PCPU(cpu, fwver), (unsigned long long)TSS(cpu)); klog(b); }
         char* uelf = load_kelf(uek, symbols, values, uelf_base, &uelf_entry, uelf_virt_base);
         uintptr_t uelf_cr3 = (uintptr_t)kmalloc(24576);
         uelf_cr3 = ((uelf_cr3 + 4095) | 4095) - 4095;
         uelf_cr3s[cpu] = uelf_cr3;
-        { char b[64]; snprintf(b, sizeof b, "S4b cpu=%d cr3=%#llx", cpu, (unsigned long long)uelf_cr3); notify(b); }
+        { char b[64]; snprintf(b, sizeof b, "S4b cpu=%d cr3=%#llx", cpu, (unsigned long long)uelf_cr3); klog(b); }
         values[uelf_cr3_idx] = virt2phys_or_die(uelf_cr3, 0, kernel_dmap, kernel_cr3);
         { char b[128]; snprintf(b, sizeof b, "P cpu=%d cr3=%#llx phys=%#llx base=%#llx end=%#llx",
               cpu, (unsigned long long)uelf_cr3, (unsigned long long)values[uelf_cr3_idx],
@@ -1719,9 +1720,9 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         values[uelf_entry_idx] = (uintptr_t)uelf_entry - (uintptr_t)uelf_base[0] + uelf_virt_base;
         void* entry = 0;
         void* base[2] = {0};
-        { char b[64]; snprintf(b, sizeof b, "S4c cpu=%d", cpu); notify(b); }
+        { char b[64]; snprintf(b, sizeof b, "S4c cpu=%d", cpu); klog(b); }
         char* kelf = load_kelf(kek, symbols, values, base, &entry, 0);
-        { char b[64]; snprintf(b, sizeof b, "S4d cpu=%d", cpu); notify(b); }
+        { char b[64]; snprintf(b, sizeof b, "S4d cpu=%d", cpu); klog(b); }
         build_uelf_cr3(uelf_cr3, uelf_base, uelf_virt_base, dmem_virt_base,
                        shared_area_kernel, shared_area_user,
                        kernel_dmap, kernel_cr3);
