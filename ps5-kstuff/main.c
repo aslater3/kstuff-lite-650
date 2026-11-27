@@ -433,16 +433,23 @@ static uint64_t virt2phys_or_die(uintptr_t addr, uint64_t* phys_limit, uint64_t 
 
 static void build_uelf_pml1(uint64_t pml1_virt, uint64_t user_start, uint64_t user_end, uint64_t dmap, uint64_t cr3)
 {
+    /* Build the whole PML1 in userspace and push it with ONE copyin. The old
+     * version issued one copyin (2 kwrite20 + a pipe write) per 4 KiB page. */
+    static uint64_t ptes[512];
+    uint64_t n = (user_end - user_start + 4095) >> 12;
+    if(n > 512)
+        die();
     uint64_t phys = 0;
     uint64_t phys_end = 0;
     uint64_t vaddr = user_start;
-    for(uint64_t i = 0; vaddr < user_end; i++, vaddr += 4096)
+    for(uint64_t i = 0; i < n; i++, vaddr += 4096)
     {
         if(vaddr >= phys_end)
             phys = virt2phys_or_die(vaddr, &phys_end, dmap, cr3);
-        copyin(pml1_virt+8*i, &(uint64_t[1]){phys | 7}, 8);
+        ptes[i] = phys | 7;
         phys += 4096;
     }
+    copyin(pml1_virt, ptes, n * 8);
 }
 
 uint64_t kernel_get_proc(uint64_t pid)
@@ -555,12 +562,18 @@ static void build_uelf_shared_area_mapping(uint64_t pml1_virt,
         die();
 
     uint64_t pte = (user_address - uelf_virt_base) >> 12;
-    for(uint64_t offset = 0; offset < SHARED_AREA_SIZE; offset += 4096)
     {
-        uint64_t phys = virt2phys_or_die(kernel_address + offset, 0,
-                                        dmap, cr3);
-        copyin(pml1_virt + 8 * (pte + offset / 4096),
-               &(uint64_t[1]){phys | 7}, 8);
+        static uint64_t sptes[64];
+        uint64_t n = SHARED_AREA_SIZE / 4096;
+        if(pte + n > 512)
+            die();
+        for(uint64_t i = 0; i < n; i++)
+        {
+            uint64_t phys = virt2phys_or_die(kernel_address + i * 4096, 0,
+                                            dmap, cr3);
+            sptes[i] = phys | 7;
+        }
+        copyin(pml1_virt + 8 * pte, sptes, n * 8);
     }
 }
 
@@ -588,7 +601,14 @@ void build_uelf_cr3(uint64_t uelf_cr3, void* uelf_base[2],
         die();
     uint64_t pml4_virt = uelf_cr3;
     copyin(pml4_virt, zeros, 4096);
-    kmemcpy((void*)(pml4_virt+2048), (void*)(dmap+cr3+2048), 2048);
+    /* The upper PML4 half must be shared with the kernel. kmemcpy is `int 179`
+     * which treats src as a USER pointer — passing a dmap kernel address here
+     * copies garbage instead of the kernel's tables. Round-trip via userspace. */
+    {
+        static uint64_t kernel_pml4_upper[256];
+        copyout(kernel_pml4_upper, dmap + cr3 + 2048, sizeof(kernel_pml4_upper));
+        copyin(pml4_virt + 2048, kernel_pml4_upper, sizeof(kernel_pml4_upper));
+    }
     uint64_t pml3_virt = uelf_cr3 + 4096;
     uint64_t pml3_dmap = uelf_cr3 + 16384; //user-accessible direct mapping of physical memory
     copyin(pml4_virt + 8 * ((uelf_virt_base >> 39) & 511), &(uint64_t[1]){virt2phys_or_die(pml3_virt, 0, dmap, cr3) | user_page}, 8);
@@ -604,8 +624,16 @@ void build_uelf_cr3(uint64_t uelf_cr3, void* uelf_base[2],
     build_uelf_shared_area_mapping(pml1_virt, shared_area_kernel,
                                    shared_area_user, uelf_virt_base,
                                    dmap, cr3);
-    for(uint64_t i = 0; i < 512; i++)
-        copyin(pml3_dmap+8*i, &(uint64_t[1]){(i<<30) | user_large_page}, 8);
+    /* One copyin for the whole 4 KiB dmap PML3 table instead of 512 separate
+     * 8-byte copyins. Each copyin is two kwrite20 IPV6_PKTINFO socket writes
+     * plus a pipe write, so this loop alone was ~1024 socket primitives per
+     * CPU (x16 CPUs = ~16k). Batched: 2 primitives per CPU. */
+    {
+        static uint64_t dmap_pml3[512];
+        for(uint64_t i = 0; i < 512; i++)
+            dmap_pml3[i] = (i << 30) | user_large_page;
+        copyin(pml3_dmap, dmap_pml3, sizeof(dmap_pml3));
+    }
 }
 
 int find_proc(const char* name)
