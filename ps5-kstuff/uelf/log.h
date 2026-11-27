@@ -23,6 +23,10 @@ enum kstuff_syscall_tag
 void log_word(uint64_t word);
 void log_msg(const char* msg);
 int copy_shared_area_snapshot(uint64_t dst, uint64_t sz);
+int copy_shared_area_snapshot_td(uint64_t td, uint64_t dst, uint64_t sz);
+int caller_cr3_debug(uint64_t td, uint64_t* out);
+int caller_cr3_pub(uint64_t td, uint64_t* cr3);
+int copy_to_user_untracked_pub(uint64_t cr3, uint64_t dst, const void* src, uint64_t sz);
 void observe_ioctl_com_total(uint64_t com);
 void observe_ioctl_com_emulated(uint64_t com, uint32_t cmd);
 void observe_syscall_armed(enum kstuff_syscall_tag tag);

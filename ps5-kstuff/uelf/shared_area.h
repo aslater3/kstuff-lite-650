@@ -84,6 +84,8 @@ struct kstuff_metrics
     uint64_t fpkg_traps;
     uint64_t syscall_fix_traps;
     uint64_t syscall_kekcall_dispatches;
+    /* one metric slot re-purposed for the min-probe diagnostic (OBS builds):
+     * keeps struct sizes and the static asserts below untouched */
     uint64_t syscall_fself_dispatches;
     uint64_t syscall_fpkg_dispatches;
     uint64_t syscall_ioctl_dispatches;
@@ -375,6 +377,9 @@ struct kstuff_metrics
 
     /* Synthetic cleanup call-site handling. */
     uint64_t ppr_plaintext_cleanup_put_emulated;
+
+    /* Build stamp so a stale resident payload is detectable from userspace. */
+    uint64_t payload_build_stamp;
 };
 
 struct kstuff_word_log_entry
@@ -450,6 +455,7 @@ struct shared_area_layout
     struct kstuff_word_log word_log;
     struct kstuff_ioctl_com_table ioctl_com_table;
     struct kstuff_msg_log msg_log;
+    uint64_t payload_build_stamp;
 #endif
 };
 
@@ -470,14 +476,14 @@ extern struct shared_area_layout shared_area;
 #define METRIC_MAX(field, value) do { } while(0)
 #endif
 
-_Static_assert(sizeof(struct kstuff_metrics) == 2312, "unexpected metrics size");
+_Static_assert(sizeof(struct kstuff_metrics) == 2320, "unexpected metrics size");
 _Static_assert(sizeof(struct kstuff_word_log) == 264, "unexpected word log size");
 _Static_assert(sizeof(struct kstuff_ioctl_com_entry) == 24, "unexpected ioctl com entry size");
 _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl com table size");
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
-_Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
+_Static_assert(sizeof(struct kstuff_snapshot) == 6200, "unexpected snapshot size");
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14056, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 14072, "unexpected shared_area size");
 #else
 _Static_assert(sizeof(struct shared_area_layout) == 7888, "unexpected non-OBS shared_area size");
 #endif

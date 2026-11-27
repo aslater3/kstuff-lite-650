@@ -9,10 +9,14 @@
 static int copy_from_kernel_raw(void* dst, uint64_t src, uint64_t sz)
 {
     char* p_dst = dst;
+    const uint64_t dmem_size = 1ull << 39; /* DMEM window; phys beyond it is a
+     * bad walk result and DMEM+phys would fault outside the direct map */
     while(sz)
     {
         uint64_t phys, phys_end;
         if(!virt2phys(src, &phys, &phys_end))
+            return EFAULT;
+        if(phys >= dmem_size || phys_end > dmem_size)
             return EFAULT;
         size_t chk = phys_end - phys;
         if(sz < chk)
@@ -28,10 +32,13 @@ static int copy_from_kernel_raw(void* dst, uint64_t src, uint64_t sz)
 static int copy_to_kernel_raw(uint64_t dst, const void* src, uint64_t sz)
 {
     const char* p_src = src;
+    const uint64_t dmem_size = 1ull << 39;
     while(sz)
     {
         uint64_t phys, phys_end;
         if(!virt2phys(dst, &phys, &phys_end))
+            return EFAULT;
+        if(phys >= dmem_size || phys_end > dmem_size)
             return EFAULT;
         size_t chk = phys_end - phys;
         if(sz < chk)
@@ -72,6 +79,15 @@ __attribute__((noinline)) int virt2phys(uint64_t addr, uint64_t* phys,
         {
             uint64_t addr1 = next_pml & ((1ull << 52) - (1ull << i));
             addr1 |= addr & ((1ull << i) - 1);
+            /* reject entries pointing outside the DMEM window: garbage walks
+             * here used to hand phys up to 2^52 to DMEM+phys memcpy callers */
+            if(addr1 >= (1ull << 39) || ((addr1 | ((1ull << i) - 1)) + 1) > (1ull << 39))
+            {
+                METRIC_INC(virt2phys_failures);
+                log_word(0xdead0000badd0000);
+                METRIC_TIME(virt2phys_cycles_total, virt2phys_cycles_max, start_cycles);
+                return 0;
+            }
             *phys = addr1;
             *phys_limit = (addr1 | ((1ull << i) - 1)) + 1;
             METRIC_TIME(virt2phys_cycles_total, virt2phys_cycles_max, start_cycles);

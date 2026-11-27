@@ -1,5 +1,6 @@
 #define sysctl __sysctl
 #include <sys/types.h>
+#include <stddef.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
@@ -10,6 +11,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include "../prosper0gdb/r0gdb.h"
 #include "../prosper0gdb/offsets.h"
 #include "../gdb_stub/dbg.h"
@@ -21,8 +23,25 @@ void* dlsym(void*, const char*);
 void* memcpy(void * __restrict, const void * __restrict, size_t);
 int (*snprintf)(char * restrict str, size_t size, const char * restrict format, ...);
 
+static void klog(const char* s)
+{
+    /* Append-only log to /data (persists across reboots). Opened lazily,
+     * one write() per call — no buffering, so a crash loses at most the
+     * current line, never earlier ones. */
+    int fd = open("/data/kstuff.log", O_WRONLY | O_CREAT | O_APPEND, 0777);
+    if(fd >= 0)
+    {
+        const char* q = s;
+        while(*q) q++;
+        write(fd, s, q - s);
+        write(fd, "\n", 1);
+        close(fd);
+    }
+}
+
 void notify(const char* s)
 {
+    klog(s);
     struct
     {
         char pad1[0x10];
@@ -52,6 +71,13 @@ void die(int line)
         q /= 10;
     }
     notify(buf);
+    { char lb[48]; char* p2 = lb; const char* pre = "die line=";
+      while(*pre) *p2++ = *pre++;
+      int l2 = line, dg = 1;
+      while(l2 / 10 > dg) dg *= 10;
+      while(dg) { *p2++ = '0' + (l2 / dg) % 10; dg /= 10; }
+      *p2 = 0;
+      klog(lb); }
     r0gdb_cleanup();
     asm volatile("ud2");
 }
@@ -160,7 +186,11 @@ static void* kmalloc(size_t sz)
     return 0;
 }
 
+#ifdef NCPUS_OVERRIDE
+#define NCPUS NCPUS_OVERRIDE
+#else
 #define NCPUS 16
+#endif
 #define IDT (offsets.idt)
 /*
  * TODO(FW_PORT): verify GDT/TSS array stride, CPU count, PCPU stride, and the
@@ -170,7 +200,29 @@ static void* kmalloc(size_t sz)
  */
 #define GDT(i) (offsets.gdt_array+0x68*(i))
 #define TSS(i) (offsets.tss_array+0x68*(i))
+/* 6.50 experiment: force the 0x980 stride (7.00+ layout) — the <0x700 branch
+ * (0x900) is suspected wrong for 6.50 and crashes the per-CPU load loop. */
+/* 6.50-verified (dump needle scan): pcpu structsize on 6.50 is 0x900 — the
+ * cpu_index field at +0x34 increments 0..15 cleanly at 0x900, and reads 0
+ * padding at 0x980. The fw>=0x700 ? 0x980 : 0x900 boundary is correct as-is
+ * (6.50 = 0x650 < 0x700 -> 0x900). */
 #define PCPU(i, fwver) ((fwver >= 0x700) ? (offsets.pcpu_array+0x980*(i)) : (offsets.pcpu_array+0x900*(i)))
+/* Current CPU id: on Orbis the kernel GS base (MSR 0xC0000101) points at
+ * this CPU's pcpu block, so (gsbase - pcpu_array)/stride gives the cpu. */
+static inline int current_cpu(void)
+{
+    uint32_t lo, hi;
+    __asm__ __volatile__("movq %%gs:0, %0" : "=r"(*(uint64_t*)&lo) : : );
+    /* safer: read KERNEL_GS_BASE via rdmsr is not available pre-wrmsr; use
+     * the per-cpu mapping instead: uelf runs with the uelf cr3 but kernel
+     * GDT/GS still hold the kernel pcpu. Fall back to cpu 0 if unsure. */
+    uint64_t gsbase = 0;
+    __asm__ __volatile__("mov %%gs:0, %0" : "=r"(gsbase));
+    uint64_t fwver = r0gdb_get_fw_version() >> 16;
+    uint64_t stride = fwver >= 0x700 ? 0x980 : 0x900;
+    int cpu = (int)((gsbase - offsets.pcpu_array) / stride);
+    return (cpu >= 0 && cpu < NCPUS) ? cpu : 0;
+}
 
 size_t virt2file(uint64_t* phdr, uint16_t phnum, uintptr_t addr)
 {
@@ -214,13 +266,27 @@ void* load_kelf(void* ehdr, const char** symbols, uint64_t* values, void** base,
         mapped_kptr = (uint64_t)kptr;
     base[0] = kptr;
     base[1] = kptr + kernel_size;
+    /* Build the image in a local userspace staging buffer first, then push it to
+     * the kernel in ONE kmemcpy. kmemcpy is `int 179` — a kernel-mode trap — so
+     * doing it per-PT_LOAD (plus one int 179 per zero-fill chunk) multiplied the
+     * trap volume by segment count on every CPU, across 16 CPUs x 2 ELFs. One
+     * staging pass keeps the kernel trap count constant per load_kelf call. */
+    char* staging = malloc(kernel_size);
+    if(!staging)
+        die();
+    for(size_t i = 0; i < kernel_size; i++)
+        staging[i] = 0;
     for(size_t i = 0; i < phnum; i++)
     {
         uint64_t* h = phdr + 7*i;
         if((uint32_t)h[0] != 1)
             continue;
-        kmemcpy(kptr+h[2], (char*)ehdr + h[1], h[4]);
-        kmemzero(kptr+h[2]+h[4], h[5]-h[4]);
+        if(h[2] + h[4] > kernel_size)
+            die();
+        char* src = (char*)ehdr + h[1];
+        char* dst = staging + h[2];
+        for(uint64_t j = 0; j < h[4]; j++)
+            dst[j] = src[j];
     }
     char* strtab = 0;
     uint64_t* symtab = 0;
@@ -271,17 +337,19 @@ void* load_kelf(void* ehdr, const char** symbols, uint64_t* values, void** base,
                 die();
             if(oia[0] + 8 > kernel_size)
                 die();
-            kpoke64(kptr+oia[0], oia[2]+value);
+            *(uint64_t*)(staging+oia[0]) = oia[2]+value;
         }
         else if((uint32_t)oia[1] == 8)
         {
             if(oia[0] + 8 > kernel_size)
                 die();
-            kpoke64(kptr+oia[0], (uint64_t)(mapped_kptr+oia[2]));
+            *(uint64_t*)(staging+oia[0]) = (uint64_t)(mapped_kptr+oia[2]);
         }
         else
             die();
     }
+    /* Single kernel write for the fully-relocated image. */
+    kmemcpy(kptr, staging, kernel_size);
     *entry = kptr + *(uint64_t*)((char*)ehdr + 24);
     return kptr;
 }
@@ -326,7 +394,20 @@ uint64_t virt2phys(uintptr_t addr, uint64_t* phys_limit, uint64_t dmap, uint64_t
     for(int i = 39; i >= 12; i -= 9)
     {
         uint64_t inner_pml;
-        copyout(&inner_pml, dmap+pml+((addr & (0x1ffull << i)) >> (i - 3)), 8);
+        ssize_t cr = copyout(&inner_pml, dmap+pml+((addr & (0x1ffull << i)) >> (i - 3)), 8);
+        if(cr != 8)
+        {
+            char vb[96]; char* p3 = vb; const char* pre2 = "v2p copyout fail lvl=";
+            while(*pre2) *p3++ = *pre2++;
+            *p3++ = '0' + ((39 - i) / 9);
+            const char* pre3 = " addr=";
+            while(*pre3) *p3++ = *pre3++;
+            for(int sh = 60; sh >= 0; sh -= 4)
+                *p3++ = "0123456789abcdef"[(addr >> sh) & 15];
+            *p3 = 0;
+            klog(vb);
+            return -1;
+        }
         if(!(inner_pml & 1)) //not present
             return -1;
         if((inner_pml & 128) || i == 12) //hugepage
@@ -1243,6 +1324,10 @@ enum kit_type kit = get_kit_type();
 static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patches, uint64_t eh_frame_offset)
 {
     shellcore_patch_failure = 0;
+    char dbg[160];
+    snprintf(dbg, sizeof(dbg), "DBG patch_shellcore: n_patches=%zu eh_off=%#lx",
+             n_patches, eh_frame_offset);
+    notify(dbg);
     int install_fpkg_hook = patches != 0;
     if(install_fpkg_hook && (!kstuff_dynlib_handle || !kstuff_dynlib_resolve
                          || !kstuff_shellcore_imports))
@@ -1283,7 +1368,14 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
     if(install_fpkg_hook
     && install_shellcore_ppr_hook(pid, shellcore_base, text_end,
                                   dmap, cr3, &locked))
+    {
+        snprintf(dbg, sizeof(dbg), "DBG fpkg hook FAILED: %s",
+                 shellcore_patch_failure ? shellcore_patch_failure : "?");
+        notify(dbg);
         return -1;
+    }
+    snprintf(dbg, sizeof(dbg), "DBG fpkg hook OK pid=%d base=%#lx", pid, shellcore_base);
+    notify(dbg);
     return 0;
 }
 
@@ -1339,6 +1431,7 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         return 1;
     }
 
+        notify("S1: offsets ok, reading patches");
     size_t n_shellcore_patches;
     uint64_t shellcore_eh_frame_offset = get_eh_frame_offset("/system/vsh/SceShellCore.elf");
     const struct shellcore_patch* shellcore_patches = get_shellcore_patches(&n_shellcore_patches);
@@ -1355,6 +1448,7 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     dbg_enter();
 #endif
 
+    notify("S2: shellcore patches resolved");
     uint64_t percpu_ist4[NCPUS];
     for(int cpu = 0; cpu < NCPUS; cpu++)
         copyout(&percpu_ist4[cpu], TSS(cpu)+28+4*8, 8);
@@ -1400,6 +1494,7 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 #endif
 
+        notify("S3: TSS/IDT read, kmalloc next");
     for(int i = 0; i < 0x300; i += 2)
         r0gdb_kmalloc(0x100);
     kmalloc_add_block(KMALLOC_CHUNK_SIZE);
@@ -1419,6 +1514,74 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     else
         shared_area_kernel = comparison_table + 65536;
     kmemzero((void*)shared_area_kernel, SHARED_AREA_SIZE);
+    /* Build stamp is the last field of the OBS shared-area layout; write it via
+     * the kernel address since `shared_area` is a uelf-resolved symbol. */
+    copyin(shared_area_kernel
+           + offsetof(struct shared_area_layout, payload_build_stamp),
+           &(uint64_t){0x36353042u}, sizeof(uint64_t));
+        notify("S4: kmalloc+comparison table done");
+
+    /* KSTUFF_DUMPMODE_BUILD (compile-time): read-only structure dump, then
+     * stop. Uses only the primitives proven working above (r0gdb copyout).
+     * No per-CPU loop, no KELF load, no hooks. File: /data/kdumplite_out.bin */
+#ifdef KSTUFF_DUMPMODE_BUILD
+    {
+        int dfd = open("/data/kdumplite_out.bin", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if(dfd < 0)
+            notify("DUMPMODE: open /data/kdumplite_out.bin failed");
+        else
+        {
+            uint64_t hdr[8] = {
+                0x4b44554dULL, r0gdb_get_fw_version() >> 16,
+                offsets.pcpu_array, offsets.tss_array,
+                offsets.gdt_array, offsets.idt,
+                0, 0
+            };
+            if(write(dfd, hdr, sizeof hdr) != sizeof hdr)
+                notify("DUMPMODE: header write failed");
+            static uint8_t dumpbuf[0x1000];
+            int derr = 0;
+            ssize_t r;
+            for(uint64_t off = 0; off < 16 * 0x1000 && !derr; off += sizeof dumpbuf)
+            {
+                r = copyout(dumpbuf, offsets.pcpu_array + off, sizeof dumpbuf);
+                if(r != (ssize_t)sizeof dumpbuf)
+                    derr = 1;
+                else if(write(dfd, dumpbuf, sizeof dumpbuf) != sizeof dumpbuf)
+                    derr = 1;
+            }
+            for(uint64_t off = 0; off < 16 * 0x100 && !derr; off += sizeof dumpbuf)
+            {
+                r = copyout(dumpbuf, offsets.tss_array + off, sizeof dumpbuf);
+                if(r != (ssize_t)sizeof dumpbuf)
+                    derr = 1;
+                else if(write(dfd, dumpbuf, sizeof dumpbuf) != sizeof dumpbuf)
+                    derr = 1;
+            }
+            for(uint64_t off = 0; off < 16 * 0x100 && !derr; off += sizeof dumpbuf)
+            {
+                r = copyout(dumpbuf, offsets.gdt_array + off, sizeof dumpbuf);
+                if(r != (ssize_t)sizeof dumpbuf)
+                    derr = 1;
+                else if(write(dfd, dumpbuf, sizeof dumpbuf) != sizeof dumpbuf)
+                    derr = 1;
+            }
+            for(uint64_t off = 0; off < 0x1000 && !derr; off += sizeof dumpbuf)
+            {
+                r = copyout(dumpbuf, offsets.idt + off, sizeof dumpbuf);
+                if(r != (ssize_t)sizeof dumpbuf)
+                    derr = 1;
+                else if(write(dfd, dumpbuf, sizeof dumpbuf) != sizeof dumpbuf)
+                    derr = 1;
+            }
+            close(dfd);
+            notify(derr ? "DUMPMODE: copyout fault" : "DUMPMODE: dump done, /data/kdumplite_out.bin");
+        }
+        notify("DUMPMODE: stopping before per-CPU loop");
+        return 0;
+    }
+#endif
+
     uint64_t kernel_dmap = get_dmap_base();
     uint64_t kernel_cr3 = r0gdb_read_cr3();
     uint64_t uelf_virt_base = (find_empty_pml4_index(0) << 39) | (-1ull << 48);
@@ -1515,15 +1678,22 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         values[tss_idx] = TSS(cpu);
         void* uelf_entry = 0;
         void* uelf_base[2] = {0};
+        { char b[64]; snprintf(b, sizeof b, "S4a cpu=%d pcpu=%#llx tss=%#llx", cpu, (unsigned long long)PCPU(cpu, fwver), (unsigned long long)TSS(cpu)); notify(b); }
         char* uelf = load_kelf(uek, symbols, values, uelf_base, &uelf_entry, uelf_virt_base);
         uintptr_t uelf_cr3 = (uintptr_t)kmalloc(24576);
         uelf_cr3 = ((uelf_cr3 + 4095) | 4095) - 4095;
         uelf_cr3s[cpu] = uelf_cr3;
+        { char b[64]; snprintf(b, sizeof b, "S4b cpu=%d cr3=%#llx", cpu, (unsigned long long)uelf_cr3); notify(b); }
         values[uelf_cr3_idx] = virt2phys_or_die(uelf_cr3, 0, kernel_dmap, kernel_cr3);
+        { char b[128]; snprintf(b, sizeof b, "P cpu=%d cr3=%#llx phys=%#llx base=%#llx end=%#llx",
+              cpu, (unsigned long long)uelf_cr3, (unsigned long long)values[uelf_cr3_idx],
+              (unsigned long long)uelf_base[0], (unsigned long long)uelf_base[1]); klog(b); }
         values[uelf_entry_idx] = (uintptr_t)uelf_entry - (uintptr_t)uelf_base[0] + uelf_virt_base;
         void* entry = 0;
         void* base[2] = {0};
+        { char b[64]; snprintf(b, sizeof b, "S4c cpu=%d", cpu); notify(b); }
         char* kelf = load_kelf(kek, symbols, values, base, &entry, 0);
+        { char b[64]; snprintf(b, sizeof b, "S4d cpu=%d", cpu); notify(b); }
         build_uelf_cr3(uelf_cr3, uelf_base, uelf_virt_base, dmem_virt_base,
                        shared_area_kernel, shared_area_user,
                        kernel_dmap, kernel_cr3);
@@ -1531,10 +1701,12 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         kelf_bases[cpu] = (uint64_t)kelf;
         kelf_entries[cpu] = (uint64_t)entry;
     }
+        notify("S5: uelf/kelf loaded all CPUs");
     r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
     gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done loading\npatching idt... ", (uintptr_t)29);
     uint64_t cr3 = r0gdb_read_cr3();
     
+        notify("S6: wrmsr done, patching IDT");
     uint64_t iret = offsets.doreti_iret;
     kmemcpy((char*)(IDT+16*2), (char*)&iret, 2);
     kmemcpy((char*)(IDT+16*2+6), (char*)&iret+2, 6);
@@ -1564,7 +1736,9 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 
     //kmemzero((char*)(IDT+16*1), 16);
-    gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\napplying kdata patches... ", (uintptr_t)31);
+        notify("S7: IDT+TSS patched");
+        notify("S8: applying kdata patches");
+gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\napplying kdata patches... ", (uintptr_t)31);
 
 
 #ifdef USE_INT3_SYSCALL_HOOK
@@ -1686,6 +1860,7 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     copyin(IDT+16*9+5, "\x8e", 1);
     copyin(IDT+16*179+5, "\x8e", 1);
 
+    notify("S9: kernel hooks done, patching ShellCore");
     if (shellcore_patches)
     {
         if (patch_shellcore(shellcore_patches,
@@ -1705,7 +1880,7 @@ int main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                                "Retail";
 
     char msg[128];
-    snprintf(msg, sizeof(msg), "Welcome To Kstuff Lite 1.11\nPlayStation 5 FW: %x.%02x (%s)\nBy sleirsgoevy",
+    snprintf(msg, sizeof(msg), "S10 ALL DONE: Welcome To Kstuff Lite 1.11\nPlayStation 5 FW: %x.%02x (%s)\nBy sleirsgoevy",
              fwver >> 8, fwver & 0xFF, console_type);
     notify(msg);
 	

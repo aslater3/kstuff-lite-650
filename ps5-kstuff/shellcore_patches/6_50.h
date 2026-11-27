@@ -33,7 +33,7 @@ static struct shellcore_patch shellcore_patches_650_retail[] = {
     {0x2ba132, "\x90\xE9", 2}, //PS5 PKG Installer Patch 3
     {0x5d4367, "\xEB", 1}, //PS4 PKG Installer Patch 4
     {0x5d447c, "\xEB", 1}, //PS5 PKG Installer Patch 4
-    {0x5d72e0, "\x48\x31\xC0\xC3", 4}, //PKG Installer
+    {0x5d72e0, "\x48\x31\xC0\xC3", 4}, //PKG Installer / sceUpsrvUpdateCheck wrapper -> ret 0 (PPR auth bypass, elf-arsenal k_sc_0650)
 };
 
 static struct shellcore_patch shellcore_patches_650_testkit[] = {

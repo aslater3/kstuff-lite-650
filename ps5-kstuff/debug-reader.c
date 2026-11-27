@@ -395,6 +395,10 @@ static void print_metrics(const struct kstuff_metrics* metrics)
                metrics->ppr_plaintext_hook_value);
     tee_putc('\n');
 
+    tee_printf("payload_build_stamp=0x%016" PRIx64,
+               metrics->payload_build_stamp);
+    tee_putc('\n');
+
     tee_printf("fpkg_rejects");
     PRINT_FIELD("xts_non_fake", metrics->fpkg_reject_xts_non_fake);
     PRINT_FIELD("hmac_non_fake", metrics->fpkg_reject_hmac_non_fake);

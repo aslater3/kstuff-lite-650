@@ -198,9 +198,16 @@ void observe_current_syscall_finish(void)
     s_current_syscall_state.emu_reported = 0;
 }
 
+static int virt2phys_pml_untracked(uint64_t pml0, uint64_t addr, uint64_t* phys, uint64_t* phys_limit);
+
 static int virt2phys_untracked(uint64_t addr, uint64_t* phys, uint64_t* phys_limit)
 {
-    uint64_t pml = cr3_phys;
+    return virt2phys_pml_untracked(cr3_phys, addr, phys, phys_limit);
+}
+
+static int virt2phys_pml_untracked(uint64_t pml0, uint64_t addr, uint64_t* phys, uint64_t* phys_limit)
+{
+    uint64_t pml = pml0;
     for(int i = 39; i >= 12; i -= 9)
     {
         if(pml >= ((1ull << 39) - (1ull << 12)))
@@ -225,9 +232,108 @@ static int copy_to_kernel_untracked(uint64_t dst, const void* src, uint64_t sz)
 {
     const char* p_src = src;
     uint64_t phys, phys_end;
+    const uint64_t dmem_size = 1ull << 39; /* same bound as copy_to_user_untracked */
     while(sz)
     {
         if(!virt2phys_untracked(dst, &phys, &phys_end))
+            return EFAULT;
+        if(phys >= dmem_size || phys_end > dmem_size)
+            return EFAULT;
+        size_t chk = phys_end - phys;
+        if(sz < chk)
+            chk = sz;
+        memcpy(DMEM + phys, p_src, chk);
+        dst += chk;
+        p_src += chk;
+        sz -= chk;
+    }
+    return 0;
+}
+
+/* Resolve the calling thread's user CR3 so a userspace destination buffer
+ * can be translated through the caller's page tables, not uelf's own CR3
+ * (which only maps the uelf image, DMEM and the shared area). */
+static int caller_cr3(uint64_t td, uint64_t* cr3)
+{
+    uint64_t proc, vmspace, pmap_ptrs[2] = {0, 0};
+    if(kpeek64_checked(td + td_proc, &proc) || !proc)
+        return EFAULT;
+    if(kpeek64_checked(proc + 0x200, &vmspace) || !vmspace) /* p_vmspace */
+        return EFAULT;
+    /* vmspace->vm_pmap offset is firmware dependent (main.c uses 0x2C0 for
+     * <=1.02, 0x2E8 for >=6.00, else 0x2E0). Don't trust the FWVER symbol
+     * (its value is a relocated address, not the version word) — probe the
+     * candidates and accept the first that yields a sane pmap + nonzero cr3. */
+    static const uint32_t pmap_offs[] = { 0x2E8, 0x2E0, 0x2C0 };
+    for(size_t i = 0; i < sizeof(pmap_offs)/sizeof(pmap_offs[0]); i++)
+    {
+        uint64_t pmap = 0;
+        if(kpeek64_checked(vmspace + pmap_offs[i], &pmap) || !pmap)
+            continue;
+        /* reject non-canonical / user-space garbage: a real pmap lives in
+         * the kernel's direct-mapped data region */
+        if((pmap >> 48) != 0xffff || (pmap & 7) != (pmap & 7))
+            continue;
+        if(pmap < 0xffff800000000000ull || pmap >= 0xfffff80000000000ull)
+            continue;
+        if(copy_from_kernel(pmap_ptrs, pmap + 32, sizeof(pmap_ptrs)))
+            continue;
+        /* cr3 sanity: physical page-table root, page-aligned, in DRAM range */
+        if(pmap_ptrs[1] && pmap_ptrs[1] < (1ull << 39) && !(pmap_ptrs[1] & 0xfff))
+        {
+            *cr3 = pmap_ptrs[1];
+            return 0;
+        }
+    }
+    return EFAULT;
+}
+
+/* Debug: dump the caller_cr3 walk intermediates into a 8-qword buffer. */
+int caller_cr3_debug(uint64_t td, uint64_t* out)
+{
+    uint64_t proc = 0, vmspace = 0, pmap_ptrs[2] = {0, 0};
+    int step = 0;
+    if(kpeek64_checked(td + td_proc, &proc) || !proc)
+        { out[0] = 0xBAD1; out[1] = td; return EFAULT; }
+    step = 1;
+    if(kpeek64_checked(proc + 0x200, &vmspace) || !vmspace)
+        { out[0] = 0xBAD2; out[1] = proc; return EFAULT; }
+    step = 2;
+    static const uint32_t pmap_offs[] = { 0x2E8, 0x2E0, 0x2C0 };
+    out[0] = proc; out[1] = vmspace; out[2] = 0; out[3] = 0; out[4] = 0;
+    for(size_t i = 0; i < 3; i++)
+    {
+        uint64_t pmap = 0;
+        out[2] = pmap_offs[i];
+        if(kpeek64_checked(vmspace + pmap_offs[i], &pmap))
+            { out[3] = 0xBAD3; continue; }
+        out[3] = pmap;
+        if(!pmap) continue;
+        if(copy_from_kernel(pmap_ptrs, pmap + 32, sizeof(pmap_ptrs)))
+            { out[4] = 0xBAD4; continue; }
+        out[4] = pmap_ptrs[0]; out[5] = pmap_ptrs[1];
+        /* cr3 sanity: physical page-table root, page-aligned, in DRAM range */
+        if(pmap_ptrs[1] && pmap_ptrs[1] < (1ull << 39) && !(pmap_ptrs[1] & 0xfff))
+            { out[6] = step; out[7] = pmap_offs[i]; return 0; }
+    }
+    out[6] = step; out[7] = 0;
+    return EFAULT;
+}
+
+static int copy_to_user_untracked(uint64_t cr3, uint64_t dst, const void* src, uint64_t sz)
+{
+    const char* p_src = src;
+    uint64_t phys, phys_end;
+    /* cr3 comes from the caller_cr3 walk, which on a wrong vm_pmap offset can
+     * hand back garbage. A garbage huge-page entry yields phys up to 2^52;
+     * DMEM + phys then lands outside the 512G direct map -> kernel fault.
+     * Bound every translated page to the DMEM window. */
+    const uint64_t dmem_size = 1ull << 39;
+    while(sz)
+    {
+        if(!virt2phys_pml_untracked(cr3, dst, &phys, &phys_end))
+            return EFAULT;
+        if(phys >= dmem_size || phys_end > dmem_size)
             return EFAULT;
         size_t chk = phys_end - phys;
         if(sz < chk)
@@ -336,4 +442,55 @@ int copy_shared_area_snapshot(uint64_t dst, uint64_t sz)
     return 0;
 }
 
+int copy_shared_area_snapshot_td(uint64_t td, uint64_t dst, uint64_t sz)
+{
+    if(sz < sizeof(struct kstuff_snapshot))
+        return EINVAL;
+    /* dst is a userspace buffer in the caller's address space: translate it
+     * through the caller's CR3, not uelf's own. */
+    uint64_t cr3 = 0;
+    if(caller_cr3(td, &cr3))
+        return EFAULT;
+
+    struct
+    {
+        uint64_t bitmask;
+        uint64_t ready_mask;
+        struct kstuff_metrics metrics;
+    } header;
+    struct kstuff_word_log word_log;
+    struct kstuff_ioctl_com_table ioctl_com_table;
+    struct kstuff_msg_log msg_log;
+
+    header.bitmask = __atomic_load_n(&shared_area.bitmask, __ATOMIC_ACQUIRE);
+    header.ready_mask = __atomic_load_n(&shared_area.ready_mask, __ATOMIC_ACQUIRE);
+    snapshot_metrics(&header.metrics);
+    snapshot_word_log(&word_log);
+    snapshot_ioctl_com_table(&ioctl_com_table);
+    snapshot_msg_log(&msg_log);
+
+    if(copy_to_user_untracked(cr3, dst + offsetof(struct kstuff_snapshot, bitmask), &header, sizeof(header)))
+        return EFAULT;
+    if(copy_to_user_untracked(cr3, dst + offsetof(struct kstuff_snapshot, word_log), &word_log, sizeof(word_log)))
+        return EFAULT;
+    if(copy_to_user_untracked(cr3, dst + offsetof(struct kstuff_snapshot, ioctl_com_table), &ioctl_com_table, sizeof(ioctl_com_table)))
+        return EFAULT;
+    if(copy_to_user_untracked(cr3, dst + offsetof(struct kstuff_snapshot, msg_log), &msg_log, sizeof(msg_log)))
+        return EFAULT;
+    uint64_t ppr_key_pairs = __atomic_load_n(
+        &shared_area.ppr_plaintext_key_pairs_outstanding, __ATOMIC_ACQUIRE);
+    if(copy_to_user_untracked(cr3,
+            dst + offsetof(struct kstuff_snapshot,
+                           ppr_plaintext_key_pairs_outstanding),
+            &ppr_key_pairs, sizeof(ppr_key_pairs)))
+        return EFAULT;
+    return 0;
+}
+
+#endif
+
+#if KSTUFF_OBS
+int caller_cr3_pub(uint64_t td, uint64_t* cr3) { return caller_cr3(td, cr3); }
+int copy_to_user_untracked_pub(uint64_t cr3, uint64_t dst, const void* src, uint64_t sz)
+{ return copy_to_user_untracked(cr3, dst, src, sz); }
 #endif

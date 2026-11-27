@@ -68,15 +68,28 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
         _Static_assert(RAX == 6, "kekcall argument prefix must end at RAX");
         uint64_t args[RAX + 1];
         uint64_t frame;
-        if(kpeek64_checked(regs[RDI] + td_frame, &frame)
+        uint64_t td = 0;
+        /* curthread via gs:0 — the uelf runs on the kernel's per-cpu GS base,
+         * which points at this CPU's pcpu, whose first qword is curthread. */
+        __asm__ __volatile__("movq %%gs:0, %0" : "=r"(td));
+        if((td >> 48) == 0xdeb7) /* debug-encoded pointer */
+            td |= 0xffffull << 48;
+        if(!td || (td >> 48) != 0xffff
+        || kpeek64_checked(td + td_frame, &frame)
         || copy_from_kernel(args, frame, sizeof(args)))
             RETURN_HANDLE_SYSCALL();
-        int err = handle_kekcall(regs, args, args[RAX]>>32);
+        int err = handle_kekcall_td(regs, td, args, args[RAX]>>32);
         if(err != ENOSYS)
         {
-            if(!err && copy_u64_to_kernel(regs[RDI] + td_retval, args[RAX]))
+            /* FreeBSD syscall epilogue: rax = td_retval[0], CF = td_retval[1]&1.
+             * On error the user ABI is rax=errno with CF set. */
+            if(copy_u64_to_kernel(td + td_retval, (uint64_t)(int64_t)err))
                 err = EFAULT;
-            regs[RAX] = err;
+            if(copy_u64_to_kernel(td + td_retval + 8, (uint64_t)(!!err)))
+                err = EFAULT;
+            if(!err && copy_u64_to_kernel(td + td_retval, args[RAX]))
+                err = EFAULT;
+            regs[RAX] = err ? err : args[RAX];
             regs[RSP] += sizeof(uint64_t);
             regs[RIP] = (uint64_t)syscall_after;
         }

@@ -7,7 +7,7 @@ endif
 ELF := debug-reader.elf
 BIN := debug-reader.bin
 
-CFLAGS += -Wall -Wextra -g
+CFLAGS += -Wall -Wextra -g -DKSTUFF_OBS=1
 
 all: $(BIN)
 

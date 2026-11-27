@@ -18,6 +18,11 @@ extern struct sysent sysents[];
 
 int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
 {
+    return handle_kekcall_td(regs, 0, args, nr);
+}
+
+int handle_kekcall_td(uint64_t* regs, uint64_t td, uint64_t* args, uint32_t nr)
+{
     if(nr == 1)
     {
         uint64_t stack_frame[12] = {
@@ -77,7 +82,58 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
     else if(nr == 6)
     {
 #if KSTUFF_OBS
-        int err = copy_shared_area_snapshot(args[RDI], args[RSI]);
+        /* regs[RDI] is not the current thread here; resolve td from pcpu. */
+        if(!td)
+        {
+            uint64_t cur;
+            if(copy_current_thread_from_pcpu_cached(&cur))
+                return EFAULT;
+            if((cur >> 48) == 0xdeb7) /* debug-encoded pointer */
+                cur |= 0xffffull << 48;
+            if((cur >> 48) != 0xffff)
+                return EFAULT;
+            td = cur;
+        }
+        int err = copy_shared_area_snapshot_td(td, args[RDI], args[RSI]);
+#if KSTUFF_OBS && 0 /* trace disabled: console crashed with it active; keep the
+                     * code but compile it out until we capture a real panic */
+        {
+            uint64_t tdp = td, proc = 0, vmspace = 0, pmap_ptrs[2] = {0,0};
+            log_word(0xC0DE000000000000ull | (uint64_t)err);
+            log_word(tdp);
+            if(!kpeek64_checked(tdp + td_proc, &proc) && proc)
+            {
+                log_word(0xC0DE000000000001ull);
+                log_word(proc);
+                if(!kpeek64_checked(proc + 0x200, &vmspace) && vmspace)
+                {
+                    log_word(0xC0DE000000000002ull);
+                    log_word(vmspace);
+                    static const uint32_t pmap_offs[] = { 0x2E8, 0x2E0, 0x2C0 };
+                    for(size_t i = 0; i < 3; i++)
+                    {
+                        uint64_t pmap = 0;
+                        if(kpeek64_checked(vmspace + pmap_offs[i], &pmap) || !pmap)
+                            continue;
+                        log_word(0xC0DE000000000003ull | pmap_offs[i]);
+                        log_word(pmap);
+                        if(!copy_from_kernel(pmap_ptrs, pmap + 32, sizeof(pmap_ptrs)))
+                        {
+                            log_word(0xC0DE000000000004ull);
+                            log_word(pmap_ptrs[0]);
+                            log_word(pmap_ptrs[1]);
+                            if(pmap_ptrs[1])
+                                break;
+                        }
+                    }
+                }
+                else
+                    log_word(0xC0DE0000BAD20000ull | (proc & 0xffff));
+            }
+            else
+                log_word(0xC0DE0000BAD10000ull);
+        }
+#endif
         if(!err)
         {
             args[RAX] = 0;
@@ -99,9 +155,51 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
             args[RAX] = result;
         return err;
     }
+    else if(nr == 8)
+    {
+#if KSTUFF_OBS
+        /* debug: caller_cr3 walk — return out[args[RSI]] (0..7) in retval so
+         * no user-buffer translation is needed. */
+        if(!td)
+        {
+            uint64_t cur;
+            if(copy_current_thread_from_pcpu_cached(&cur))
+                return EFAULT;
+            if((cur >> 48) == 0xdeb7)
+                cur |= 0xffffull << 48;
+            if((cur >> 48) != 0xffff)
+                return EFAULT;
+            td = cur;
+        }
+        uint64_t out[8] = {0};
+        (void)caller_cr3_debug(td, out);
+        uint64_t idx = args[RSI] & 7;
+        args[RAX] = out[idx];
+        return 0;
+#else
+        return ENOSYS;
+#endif
+    }
+    else if(nr == 9)
+    {
+#if KSTUFF_OBS
+        /* minimal diagnostic: one metric increment + constant return.
+         * No walks, no copies, no td. Bisects crash #7/#8: if THIS crashes,
+         * the fault is in the kekcall dispatch/trap return itself.
+         * Reuses syscall_fself_dispatches slot (OBS metrics only; fself
+         * metrics remain meaningful under normal fself workload). */
+        METRIC_INC(syscall_fself_dispatches);
+        args[RAX] = 0xC0DE0009ull;
+        return 0;
+#else
+        return ENOSYS;
+#endif
+    }
     else if(nr == 0xffffffff)
     {
-        args[RAX] = 0;
+        /* build tag: lets probes detect a stale kload instantly
+         * ('KST650' | build#). Bump the low byte on visible changes. */
+        args[RAX] = 0x4b53543635300003ull; /* "KST650\0" . 3 */
         return 0;
     }
     return ENOSYS;
